@@ -49,7 +49,7 @@ param(
     [int]$Trace = 0
 )
 $ErrorActionPreference = "SilentlyContinue"
-$CollectorVersion = "1.5"
+$CollectorVersion = "1.6"
 $Ticket = $Ticket -replace '[^A-Za-z0-9]', ''   # it becomes part of the zip name
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 Start-Transcript -Path (Join-Path $Out "run.log") -Force | Out-Null   # the admin window closes at the end: keep what it showed
@@ -342,7 +342,7 @@ $wheaWhere = @($wheaEv | ForEach-Object {
 
 # Program crashes (Application Error 1000), by program and by the file they crashed in
 $crashes = @(Get-LogEvents "Application" @{ ProviderName = "Application Error"; Id = 1000 } |
-    ForEach-Object { [pscustomobject]@{ app = "$($_.Properties[0].Value)"; module = "$($_.Properties[3].Value)" } })
+    ForEach-Object { [pscustomobject]@{ app = "$($_.Properties[0].Value)"; module = "$($_.Properties[3].Value)"; time = $_.TimeCreated } })
 # kernelbase / ucrtbase are where any program's own unhandled error ends up: not a lead
 $sharedMod = $crashes | Where-Object { $_.module -and $_.module -ne $_.app -and $_.module -notmatch "^(kernelbase|ucrtbase)\.dll$|^unknown$" } |
     Group-Object module | Where-Object { @($_.Group.app | Sort-Object -Unique).Count -ge 3 } | Sort-Object Count -Descending | Select-Object -First 1
@@ -352,6 +352,34 @@ $appCrashes = [ordered]@{
     by_module     = @($crashes | Group-Object module | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { [ordered]@{ name = $_.Name; count = $_.Count } })
     shared_module = $(if ($sharedMod) { [ordered]@{ name = $sharedMod.Name; crashes = $sharedMod.Count; programs = @($sharedMod.Group.app | Sort-Object -Unique) } } else { $null })
 }
+# Crash counts: how often each program, service and container crashed or restarted, first and last time.
+# A crash loop can slow or freeze the whole PC (SID000748: a container restarted 1,406 times in a night).
+function Get-CrashCounts($items, [string]$kind) {   # items: name + time
+    @($items | Where-Object { $_.name } | Group-Object name | ForEach-Object {
+        $t = @($_.Group.time | Sort-Object)
+        [ordered]@{ count = $_.Count; kind = $kind; name = $_.Name; first = $t[0].ToString("yyyy-MM-dd HH:mm"); last = $t[-1].ToString("yyyy-MM-dd HH:mm")
+            most_in_one_day = [int]($t | Group-Object { $_.Date } | Measure-Object Count -Maximum).Maximum; note = "" } })
+}
+$hangEv = @(Get-LogEvents "Application" @{ ProviderName = "Application Hang"; Id = 1002 })
+$svcEv  = @(Get-SysEvents @{ ProviderName = "Service Control Manager"; Id = 7031, 7034 })   # service terminated unexpectedly
+$containers = @(if (-not $offline) {
+    foreach ($eng in "docker", "podman") {
+        if (-not (Get-Command $eng -ErrorAction SilentlyContinue)) { continue }
+        $ids = @(& $eng ps -aq 2>$null)   # Docker Desktop not running = no ids, nothing to count
+        if (-not $ids.Count) { continue }
+        & $eng inspect -f '{{.Name}}|{{.RestartCount}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.StartedAt}}' $ids 2>$null | ForEach-Object {
+            $n, $rc, $st, $ec, $at = "$_" -split '\|'
+            if ([int]$rc -gt 0) {   # Docker keeps the count since the container was created, not per day
+                [ordered]@{ count = [int]$rc; kind = "container restarted"; name = $n.TrimStart('/'); first = $null
+                    last = $(if ($at.Length -ge 16) { $at.Substring(0, 16).Replace("T", " ") } else { $null }); most_in_one_day = $null; note = "$eng, last exit code $ec, now $st" }
+            }
+        }
+    }
+})
+$crashCounts = @(@(Get-CrashCounts ($crashes | ForEach-Object { [pscustomobject]@{ name = $_.app; time = $_.time } }) "program crashed") +
+    @(Get-CrashCounts ($hangEv | ForEach-Object { [pscustomobject]@{ name = "$($_.Properties[0].Value)"; time = $_.TimeCreated } }) "program stopped responding") +
+    @(Get-CrashCounts ($svcEv | ForEach-Object { [pscustomobject]@{ name = "$($_.Properties[0].Value)"; time = $_.TimeCreated } }) "service crashed") +
+    $containers | Where-Object { $_ } | Sort-Object { $_.count } -Descending)
 $ev6008 = Get-SysEvents @{ ProviderName = "EventLog"; Id = 6008 }
 $diskEv = Get-SysEvents @{ ProviderName = "disk"; Id = 7, 51, 153 }
 $ntfsEv = @(Get-SysEvents @{ Id = 55 } | Where-Object { $_.ProviderName -match "Ntfs" })
@@ -602,6 +630,19 @@ if ($appCrashes.total) {
         ("Programs closed unexpectedly $($appCrashes.total) time(s), " + $(if ($top.count -gt 1) { "most often $($top.name) ($($top.count))" } else { "for example $($top.name)" }) + ". A program crashing in its own code points to that program, not the PC.") `
         $(if ($sm) { "$($sm.programs.Count) different programs crashed in the same file, $($sm.name) ($($sm.crashes) crashes: $($sm.programs -join ', ')). When unrelated programs fail in the same place, the cause is usually a driver or unstable memory or processor, not the programs." })
 }
+# A loop = 10+ in one day (a crash a day for a month is a nuisance, not a loop); containers have no dates: 20+ in all
+$loops = @($crashCounts | Where-Object { $_.most_in_one_day -ge 10 -or ($_.kind -eq "container restarted" -and $_.count -ge 20) } | Select-Object -First 5)
+if ($loops.Count) {
+    Add-Check "Crash loops" $false "" ((($loops | ForEach-Object {
+        $c = $_   # inside switch, $_ is the switch value
+        $when = "up to $($c.most_in_one_day) in one day; first $($c.first), last $($c.last)"
+        switch ($c.kind) {
+            "container restarted" { "Container $($c.name) restarted $($c.count) times since it was created ($($c.note), last start $($c.last))" }
+            "service crashed"     { "The $($c.name) service crashed $($c.count) times ($when)" }
+            "program stopped responding" { "$($c.name) stopped responding $($c.count) times ($when)" }
+            default               { "$($c.name) closed unexpectedly $($c.count) times ($when)" }
+        } }) -join "; ") + ". Something that keeps crashing and restarting can slow down or freeze the whole PC. This points to that software, not the hardware.")
+}
 foreach ($d in $disks) {
     $s = $d.smart
     # Windows' own counters first, smartctl (when it is there) on top
@@ -706,6 +747,7 @@ $report = [ordered]@{
     disks         = $disks
     volumes       = $volumes
     events        = $events
+    crash_counts  = @($crashCounts | Select-Object -First 50)
     bugchecks     = @($bugchecks | Select-Object -Unique)
     dumps         = $dumps
     live_dumps    = $liveDumps
@@ -782,6 +824,7 @@ Write-Host ("Kernel-Power 41: {0} (no bugcheck: {1}) | WHEA: {2} | disk errors: 
 if ($boot.last_ms) { Write-Host ("Last boot: {0:N1} s | slowed by: {1}" -f ($boot.last_ms / 1000), (($culprits | ForEach-Object { $_.name }) -join ", ")) }
 if ($perf) { Write-Host ("Idle CPU {0}% | DPC {1}% | interrupts {2}% | disk busy {3}% | free RAM {4} MB" -f `
     $perf.cpu_pct, $perf.dpc_pct, $perf.interrupt_pct, $perf.disk_busy_pct, $perf.avail_mem_mb) }
+if ($crashCounts.Count) { Write-Host ("Crash counts: " + (($crashCounts | Select-Object -First 5 | ForEach-Object { "$($_.name) $($_.count)x ($($_.kind))" }) -join " | ")) }
 if ($dumpNote) { Write-Host $dumpNote -ForegroundColor Yellow }
 if ($tempNote) { Write-Host $tempNote -ForegroundColor Yellow }
 
@@ -830,6 +873,9 @@ $bcLines = @("# Blue-screen codes: Kernel-Power 41 / WER 1001 events, then crash
     @(@($kp41 | Where-Object { [int64]$_.Properties[0].Value -ne 0 }) + @($wer1001) | Where-Object { $_ } | ForEach-Object { Format-Event $_ }) +
     @(@($dumps) + @($liveDumps) | Where-Object { $_ } | ForEach-Object { ($_ | ConvertTo-Json -Compress -Depth 3) })
 [IO.File]::WriteAllLines((Join-Path $raw "bugchecks.txt"), [string[]]$bcLines, $utf8)
+$ccLines = @("# Crash counts, last $Days days (containers: since created): count | kind | name | first | last | most in one day | note") +
+    @($crashCounts | ForEach-Object { "{0} | {1} | {2} | {3} | {4} | {5} | {6}" -f $_.count, $_.kind, $_.name, $(if ($_.first) { $_.first } else { "-" }), $_.last, $(if ($_.most_in_one_day) { $_.most_in_one_day } else { "-" }), $_.note })
+[IO.File]::WriteAllLines((Join-Path $raw "crash-counts.txt"), [string[]]$ccLines, $utf8)
 $drvLines = @("# Drivers: device | version | date | provider")
 if (-not $offline) {
     $drvLines += @(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName } | Sort-Object DeviceName | ForEach-Object {

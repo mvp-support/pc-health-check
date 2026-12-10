@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  TheMVP.in - Workstation Hang / Crash Diagnostic Collector  (Linux)
-#  Version: 1.6  (2026-11-17)  - without a ticket: tip to ask an AI assistant about summary.json
+#  Version: 1.7  (2026-12-10)  - crash counts: how often each service, program and container crashed or restarted
+#           1.6  (2026-11-17)  - without a ticket: tip to ask an AI assistant about summary.json
 #           1.5  (2026-11-17)  - graphics card PCIe lanes, monitor on the motherboard port, pstore crash records
 #           1.4  (2026-11-16)  - INFO level (XMP on, non-persistent journal), owner wording without a ticket,
 #                                laptop battery wear, virtual machines skip sensor warnings
@@ -21,7 +22,7 @@
 #  smartmontools / rasdaemon / lm-sensors / stress-ng / gpu-burn (skip with --no-install).
 # =============================================================================
 
-VERSION="1.6"
+VERSION="1.7"
 TICKET=NOTICKET; case "${1:-}" in ""|-*) ;; *) TICKET="$1"; shift ;; esac   # no ticket: own-use run, options may come first
 TICKET="$(printf '%s' "$TICKET" | tr -cd 'A-Za-z0-9')"; [ -n "$TICKET" ] || TICKET=NOTICKET   # it becomes part of the file name
 STRESS_MIN=0; GPU_STRESS_MIN=0; DAYS=30; INSTALL=1
@@ -296,7 +297,7 @@ grep -E "$LOCKUP_RE" "$KLOG" > "$RAW/lockups.txt"
 grep -oE 'likely on CPU [0-9]+ \(core [0-9]+' "$RAW/segfaults.txt" \
   | sed -E 's/likely on CPU ([0-9]+) \(core ([0-9]+)/core \2 (cpu \1)/' \
   | sort | uniq -c | sort -rn > "$RAW/segfault_core_map.txt"
-SEGV_PROGS=$(grep -oE '[a-zA-Z0-9_.-]+\[[0-9]+\]: segfault' "$RAW/segfaults.txt" | sed 's/\[.*//' | sort -u | tr '\n' ' ')
+SEGV_PROGS=$(grep -oE '[a-zA-Z0-9_.-]+\[[0-9]+\]: segfault' "$RAW/segfaults.txt" | sed 's/\[.*//' | sort | uniq -c | sort -rn | awk '{printf "%s(%s) ", $2, $1}')
 SEGV_LIBS=$(grep -oE ' in [^ []+' "$RAW/segfaults.txt" | sed 's/ in //' | sort -u | tr '\n' ' ')
 SEGV_PROG_N=$(echo "$SEGV_PROGS" | wc -w)
 TOP_CORE_LINE="$(awk '{c[$3]+=$1} END{for(k in c) print c[k], k}' "$RAW/segfault_core_map.txt" | sort -rn | head -1)"
@@ -327,6 +328,58 @@ for p in /sys/fs/pstore /var/lib/systemd/pstore; do
 done
 PSTORE_N=$(find "$RAW/pstore" -type f 2>/dev/null | grep -c .)
 [ "$PSTORE_N" -gt 0 ] && flag RED PSTORE "Kernel crash records from an earlier start-up (pstore, $PSTORE_N file(s), see raw/pstore) - a crash that never reached the system log."
+
+# Crash counts: how often each service, program and container crashed or restarted. A crash loop (e.g. a
+# container restarted 1,406 times in a night, SID000748) can slow or freeze the whole PC.
+# raw/crash_counts.txt rows: count|kind|name|first|last|note|most in one day
+CRASHES="$RAW/crash_counts.txt"; : > "$CRASHES"
+if have journalctl; then
+  timeout 120 journalctl --no-pager -o short-iso --since "-${DAYS} days" \
+      _PID=1 + SYSLOG_IDENTIFIER=systemd-coredump + _TRANSPORT=kernel 2>/dev/null \
+    | grep -E 'Failed with result|Scheduled restart job|segfault at|dumped core|Killed process [0-9]+ \(' \
+    | awk '
+      { t = substr($1, 1, 16); sub("T", " ", t); k = ""; n = "" }
+      /\.service: Failed with result/ && match($0, /[^ ]+\.service: Failed/)    { n = substr($0, RSTART, RLENGTH - 8); k = "service failed" }
+      /Scheduled restart job/ && match($0, /[^ ]+\.service: Scheduled/)          { n = substr($0, RSTART, RLENGTH - 11); k = "service restarted" }
+      / segfault at / && match($0, /[^ ]+\[[0-9]+\]: segfault at/)              { n = substr($0, RSTART, RLENGTH); sub(/\[.*/, "", n); k = "segfault" }
+      /dumped core/ && match($0, /Process [0-9]+ \([^)]*\)/)                     { n = substr($0, RSTART, RLENGTH); k = "core dump" }
+      /Killed process/ && match($0, /Killed process [0-9]+ \([^)]*\)/)           { n = substr($0, RSTART, RLENGTH); k = "killed, out of memory" }
+      k == "core dump" || k == "killed, out of memory" { sub(/^[^(]*\(/, "", n); sub(/\)$/, "", n) }
+      k != "" { key = k "|" n; c[key]++; if (!(key in f)) f[key] = t; l[key] = t
+                d = key "|" substr(t, 1, 10); dc[d]++; if (dc[d] > m[key]) m[key] = dc[d] }
+      END { for (x in c) print c[x] "|" x "|" f[x] "|" l[x] "||" m[x] }' >> "$CRASHES"
+fi
+# Containers: restart count since the container was created (Docker / Podman keep it; the journal often does not)
+for eng in docker podman; do
+  have "$eng" || continue
+  timeout 20 "$eng" ps -aq 2>/dev/null | xargs -r timeout 20 "$eng" inspect \
+      -f '{{.Name}}|{{.RestartCount}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.StartedAt}}' 2>/dev/null \
+    | while IFS='|' read -r n rc st ec at; do
+        [ "${rc:-0}" -gt 0 ] 2>/dev/null && echo "$rc|container restarted|${n#/}|-|$(echo "${at%%.*}" | tr T ' ' | cut -c1-16)|$eng, last exit code $ec, now $st|-"
+      done >> "$CRASHES"
+done
+sort -t'|' -k1,1nr -o "$CRASHES" "$CRASHES"
+# Flag the 5 biggest loops, one line per name (a segfault and its core dump are the same crash). A loop = 10+ in
+# one day: a crash a day for a month is a nuisance, not a loop (Ubuntu's apport-autoreport fails a few times a
+# day). Containers have no dates: 20+ in all.
+SEEN="|"
+while IFS='|' read -r n k name first last note most; do
+  case "$k" in "service restarted") continue ;; esac   # same events as "service failed"
+  if [ "$k" = "container restarted" ]; then [ "$n" -ge 20 ] || continue; else [ "${most:-0}" -ge 10 ] || continue; fi
+  case "$SEEN" in *"|$name|"*) continue ;; esac
+  SEEN="$SEEN$name|"
+  if [ "$k" = "container restarted" ]; then
+    flag AMBER CRASH_LOOP "Container $name has restarted $n times since it was created ($note, last start $last) - it keeps crashing; a restart loop can slow or freeze the whole PC. Its own log: sudo ${note%%,*} logs --tail 100 $name"
+  else
+    case "$k" in
+      "service failed") what="Service $name failed" ;;
+      "killed, out of memory") what="Program $name was killed for lack of memory" ;;
+      *) what="Program $name crashed ($k)" ;;
+    esac
+    flag AMBER CRASH_LOOP "$what $n times in the last $DAYS days (up to $most in one day; first $first, last $last) - it keeps crashing; a restart loop can slow or freeze the whole PC."
+  fi
+  [ "$(echo "$SEEN" | tr -cd '|' | wc -c)" -gt 5 ] && break
+done < "$CRASHES"
 
 if have ras-mc-ctl; then
   run ras.txt ras-mc-ctl --summary
@@ -535,6 +588,8 @@ elif grep -q '|CPU_LOAD_TJMAX|\|GPU_LOAD_HOT|\|CPU_IDLE_HOT|' "$FLAGS"; then
   CAUSE="Thermal / cooling. Next: check cooler pump and mount, repaste, fans and case airflow, power limits."
 elif grep -q '|OOM|' "$FLAGS"; then
   CAUSE="Workload exceeds RAM (software sizing), not a hardware fault."
+elif grep -q '|CRASH_LOOP|' "$FLAGS"; then
+  CAUSE="Software: a service, program or container keeps crashing and restarting (see Crash counts), not a hardware fault. Next: read its own log, fix or update it, or stop it restarting, then retest."
 fi
 if [ "$TICKET" = NOTICKET ]; then   # own-use run: no technician steps (SOP, engineer review) on the owner's screen
   VERDICT="${VERDICT/needs engineer review/worth a closer look}"
@@ -578,6 +633,13 @@ if [ "$SEGV_N" -gt 0 ]; then
   echo " Crashing programs: $SEGV_PROGS"
   echo " Crashing in libs : $SEGV_LIBS"
 fi
+if [ -s "$CRASHES" ]; then
+  echo " Crash counts (last $DAYS days; containers since created), most first:"
+  head -15 "$CRASHES" | while IFS='|' read -r n k name first last note most; do
+    printf '   %6s x %-22s %s  (%s%s)\n' "$n" "$k" "$name" "$([ "$first" = - ] || echo "first $first, ")last $last$([ "$most" = - ] || echo ", up to $most in one day")" "${note:+; $note}"
+  done
+  [ "$(grep -c . "$CRASHES")" -gt 15 ] && echo "   ... full list: raw/crash_counts.txt"
+fi
 echo "--------------------------------------------------------------"
 echo " FLAGS"
 for lvl in RED AMBER GREEN INFO; do
@@ -595,6 +657,9 @@ echo "  \"verdict\": \"$(echo "$VERDICT" | cut -d' ' -f1)\", \"likely_cause\": \
 echo "  \"cpu\": \"$(echo "$CPU_NAME" | json_esc)\", \"microcode\": \"$UCODE\", \"raptor_lake\": $RAPTOR,"
 echo "  \"bios\": \"$(echo "$BIOS_VER $BIOS_DATE" | json_esc)\", \"board\": \"$(echo "$BOARD" | json_esc)\", \"kernel\": \"$KERNEL\","
 echo "  \"counts\": {\"mce\": $MCE_N, \"segfault\": $SEGV_N, \"gpu_xid\": $XID_N, \"pcie_aer\": $AER_N, \"nvme_err\": $NVME_ERR_N, \"oom\": $OOM_N, \"lockup\": $PANIC_N, \"edac\": $EDAC_N, \"pstore\": $PSTORE_N, \"unsafe_shutdowns\": $UNSAFE_TOTAL, \"power_cycles\": $PCYC_TOTAL},"
+echo "  \"crash_counts\": ["
+awk -F'|' 'BEGIN{n=0} NR<=50 {for (i=2;i<=6;i++) {gsub(/\\/,"\\\\",$i); gsub(/"/,"\\\"",$i)} printf "%s    {\"count\":%d,\"kind\":\"%s\",\"name\":\"%s\",\"first\":\"%s\",\"last\":\"%s\",\"most_in_one_day\":%s,\"note\":\"%s\"}", (n++?",\n":""), $1,$2,$3,$4,$5,($7 ~ /^[0-9]+$/ ? $7 : "null"),$6} END{print ""}' "$CRASHES"
+echo "  ],"
 echo "  \"segfault_top_core\": \"${TOP_CORE:-}\", \"segfault_top_core_pct\": $CORE_SHARE,"
 echo "  \"virtual\": \"$VIRT\", \"laptop\": $LAPTOP, \"battery_health_pct\": \"${BATT_PCT:-}\","
 echo "  \"temps\": {\"load_test_ran\": $LOAD_RAN, \"cpu_idle_c\": \"${T_CPU_IDLE:-}\", \"cpu_load_peak_c\": \"${T_CPU_LOAD:-}\", \"cpu_load_watts_peak\": \"${W_CPU_LOAD:-}\", \"cpu_load_mhz_min\": \"${MHZ_LOAD_MIN:-}\", \"gpu_idle_c\": \"${T_GPU_IDLE:-}\", \"gpu_load_peak_c\": \"${T_GPU_LOAD:-}\", \"gpu_load_watts_peak\": \"${W_GPU_LOAD:-}\", \"gpu_thermal_slowdown_samples\": $GPU_THERM_SLOW},"
